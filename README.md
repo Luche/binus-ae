@@ -6,7 +6,7 @@ and keeps a progress tracker page you can open on your phone.
 | Role | What it does |
 |---|---|
 | Site Supervisor | Approves every pending (red-dotted) logbook month. |
-| Faculty Supervisor | Approves pending logbook months (consultation date = now, feedback = `ok`), clicks **Approve** / **Extend** on every assignment, and approves a final report **only** when every logbook month and every assignment of that student is approved. |
+| Faculty Supervisor | Approves pending logbook months (consultation date = now, feedback = `ok`), clicks **Approve** / **Extend** on every assignment, and downloads and approves every final report waiting for you. |
 | Tracker | A static HTML page: per period, one row per student, logbook + assignment status per month, final report status, and a "Needs you" list. |
 
 It drives a real browser (WebKit, Chromium or Google Chrome via Playwright) and clicks the same buttons you would. It is unofficial: if the

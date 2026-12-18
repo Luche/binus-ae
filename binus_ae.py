@@ -348,10 +348,6 @@ class Bot:
         if not n:
             log.info("  nothing to approve")
             return
-        unfinished = self.unfinished_members(r["id"])
-        if unfinished:
-            log.info("  skip: not finished (%s)", "; ".join(unfinished))
-            return
         submit = p.locator("#btnsbt")
         if not submit.is_visible():
             log.warning("  no SUBMIT button (inactive term?)")
@@ -400,19 +396,6 @@ class Bot:
             p.wait_for_timeout(250)
         self.stats["errors"] += 1
         log.warning("  no confirmation after SUBMIT")
-
-    def unfinished_members(self, group_id):
-        """Why the group's students aren't finished yet; empty when every member is complete."""
-        for per in self.status or []:
-            g = per["groups"].get(group_id)
-            if not g:
-                continue
-            names = [x.strip() for x in re.split(r",|<br\s*/?>|\n", g["memberDetails"] or "") if x.strip()]
-            members = [s for s in per["students"] if s["id"] == g["binusianID"] or s["name"] in names]
-            if not members or len(members) < len(names):
-                return ["student not found in logbook list"]
-            return [f"{s['name']}: {', '.join(t for _, t in s['todo']) or 'not complete'}" for s in members if not s["complete"]]
-        return ["no status for this group"]
 
     # ---------- status / tracker ----------
 
@@ -997,8 +980,8 @@ def main():
     log.info(summary)
     full_run = not (args.dry_run or args.report or args.only or args.role or args.periods) and args.limit is None
     if full_run and not errors and not login_failed:
-        STATE.mkdir(parents=True, exist_ok=True)
-        (STATE / "last_success").write_text(f"{datetime.now():%Y-%m}\n")
+        HOME.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(f"{datetime.now():%Y-%m}\n")
     print(f"SUMMARY: {'[dry-run] ' if args.dry_run else ''}{summary}")
     notify(f"{'[dry-run] ' if args.dry_run else ''}{summary}")
     if login_failed and not bots:
