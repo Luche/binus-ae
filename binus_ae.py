@@ -7,6 +7,7 @@ approves final reports of students who finished everything. Run `binus-ae setup`
 import argparse
 import getpass
 import html
+import json
 import logging
 import os
 import plistlib
@@ -47,6 +48,13 @@ ASSIGNMENT = ("Assignment", "#strmAssignment")
 FINAL_REPORT = ("/FinalReport/FinalReportFSIndex", "#strmFinalReportFS")
 
 log = logging.getLogger("binus_ae")
+json_mode = False
+
+
+def emit(event, **data):
+    if json_mode:
+        print(json.dumps({"event": event, **data}), flush=True)
+
 
 JS_SETTLED = r"""() => {
   if (window.jQuery && jQuery.active > 0) return false;
@@ -123,6 +131,8 @@ class Bot:
         self.feedback = os.getenv("FEEDBACK", "ok")
         self.dialogs: list[str] = []
         self.status = None
+        self.items = args.items  # IDs to handle; None = everything
+        self.reported = set()
         self.stats = {"logbook_months": 0, "logbook_students": 0, "asg_approved": 0, "asg_extended": 0, "fr_groups": 0, "errors": 0}
         page.on("dialog", self._on_dialog)
 
@@ -133,6 +143,31 @@ class Bot:
             d.accept()
         except PWError:
             pass
+
+    # ---------- items (--json / --items) ----------
+
+    def item_id(self, section, r, *key):
+        """role|section|period|student or group|...; sizes are in the key, so an item that changed no longer matches."""
+        return "|".join(["ss" if self.ss else "fs", section, r["period"]["v"], r["id"], *map(str, key)])
+
+    def wanted(self, prefix):
+        return self.items is None or any(i.startswith(prefix) for i in self.items)
+
+    def report(self, id, result, r=None, label="", reason=""):
+        self.reported.add(id)
+        role, section = id.split("|")[:2]
+        emit("item", id=id, result=result, role=role, section=section, reason=reason, label=label,
+             period=r["period"]["t"] if r else "", student=r["id"] if r else "", name=r["name"] if r else "")
+
+    def changed(self, id, prefix, r):
+        """True if --items was given without this exact item; reports the previewed version as skipped."""
+        if self.items is None or id in self.items:
+            return False
+        for old in self.items:
+            if old.startswith(prefix):
+                log.info("  changed since the preview, skipped")
+                self.report(old, "skipped", r, reason="changed since the preview")
+        return True
 
     def settle(self, timeout=45000):
         p = self.page
@@ -192,6 +227,9 @@ class Bot:
             "os => os.map(o => ({v: o.value, t: o.textContent.trim()}))"
         )
         opts = [o for o in opts if o["v"]]
+        if self.items is not None:
+            values = {i.split("|")[2] for i in self.items}
+            return [o for o in opts if o["v"] in values]
         return [opts[i - 1] for i in sorted(set(picks)) if 0 < i <= len(opts)]
 
     def next_page(self):
@@ -202,13 +240,14 @@ class Bot:
         self.settle()
         return True
 
-    def next_yellow(self, menu, period, done):
+    def next_yellow(self, menu, period, done, section):
         self.open_list(menu, period)
         while True:
             for r in self.page.evaluate(JS_STUDENT_ROWS):
                 # Assignment: neither the yellow highlight nor STATUS reliably shows extension requests, so check everyone.
                 # Site Supervisor: yellow means already approved by SS, so check everyone for red-dotted months.
-                if (menu is ASSIGNMENT or self.ss or r["yellow"]) and r["id"] not in done:
+                if (menu is ASSIGNMENT or self.ss or r["yellow"]) and r["id"] not in done \
+                        and self.wanted(self.item_id(section, {**r, "period": period}, "")):
                     return r
             if not self.next_page():
                 return None
@@ -233,17 +272,20 @@ class Bot:
                 log.warning("  student row not found anymore")
                 return False
 
-    def each_yellow(self, menu, periods, handler):
+    def each_yellow(self, menu, periods, handler, section):
+        if not self.wanted(f"{'ss' if self.ss else 'fs'}|{section}|"):
+            return
         handled = 0
         self.goto_menu(menu)
         for period in self.periods(menu, periods):
             log.info("Period: %s", period["t"])
             done = set()
             while self.limit is None or handled < self.limit:
-                r = self.next_yellow(menu, period, done)
+                r = self.next_yellow(menu, period, done, section)
                 if not r:
                     break
                 done.add(r["id"])
+                r["period"] = period
                 handled += 1
                 log.info(" Student %s %s", r["id"], r["name"])
                 try:
@@ -252,18 +294,23 @@ class Bot:
                 except Exception as e:
                     self.stats["errors"] += 1
                     log.exception("  ERROR on %s %s: %s", r["id"], r["name"], e)
+                    reason = f"{str(e).splitlines()[0] if str(e) else type(e).__name__}; check it on the site"
+                    left = [i for i in self.items or [] if i.startswith(self.item_id(section, r, "")) and i not in self.reported]
+                    for i in left or [self.item_id(section, r)]:
+                        self.report(i, "failed", r, reason=reason)
 
     # ---------- logbook ----------
 
     def run_logbook(self, periods):
         log.info("=== LOGBOOK ===")
-        self.each_yellow(LOGBOOK, periods, self.logbook_student)
+        self.each_yellow(LOGBOOK, periods, self.logbook_student, "logbook")
 
     def logbook_student(self, r):
         attempted = set()
         approved = False
         while True:
-            pending = [t for t in self.page.evaluate(JS_MONTH_TABS) if t["dot"] and t["name"] not in attempted]
+            pending = [t for t in self.page.evaluate(JS_MONTH_TABS) if t["dot"] and t["name"] not in attempted
+                       and self.wanted(self.item_id("logbook", r, t["name"], ""))]
             if not pending:
                 if not attempted:
                     log.info("  no red-dotted month")
@@ -272,14 +319,17 @@ class Bot:
             attempted.add(tab["name"])
             self.page.locator(f"[data-ae-tab='{tab['i']}']").click()
             self.settle()
-            approved |= self.logbook_month(tab["name"])
+            approved |= self.logbook_month(tab["name"], r)
         if approved:
             self.stats["logbook_students"] += 1
 
-    def logbook_month(self, month):
+    def logbook_month(self, month, r):
         p = self.page
         selects = p.locator("#logBookTable select[id^='select_'], #logBookTable select[class*='select_']")  # SS selects have only the class
         n = selects.count()
+        id, label = self.item_id("logbook", r, month, n), f"{month}, {n} day(s)"
+        if self.changed(id, self.item_id("logbook", r, month, ""), r):
+            return False
         approve = "3" if self.ss else "4"  # Approve value: 3 for Site Supervisor, 4 for Faculty Supervisor
         for i in range(n):
             if selects.nth(i).input_value() != approve:
@@ -287,11 +337,13 @@ class Bot:
         submit = p.locator("#btnsbt")
         if not submit.is_visible():
             log.warning("  %s: no SUBMIT button (nothing to approve?)", month)
+            self.report(id, "skipped", r, label, "no Submit button")
             return False
         now = datetime.now().strftime("%Y-%m-%d %I:%M %p")
         if self.dry:
             extra = "" if self.ss else f", date={now}, feedback={self.feedback!r}"
             log.info("  [dry-run] %s: would approve %d day(s)%s", month, n, extra)
+            self.report(id, "pending", r, label)
             return False
         if not self.ss:  # Site Supervisor has no consultation date/feedback
             p.locator("#ConsDate").evaluate(JS_SET_VALUE, now)
@@ -303,29 +355,34 @@ class Bot:
         if any(re.search(r"success", m, re.I) for m in msgs):
             self.stats["logbook_months"] += 1
             log.info("  %s: approved %d day(s)", month, n)
+            self.report(id, "approved", r, label)
             return True
         self.stats["errors"] += 1
         log.warning("  %s: submit did not report success (%s)", month, msgs)
+        self.report(id, "failed", r, label, "the site did not confirm it; check it on the site")
         return False
 
     # ---------- assignment ----------
 
     def run_assignment(self, periods):
         log.info("=== ASSIGNMENT ===")
-        self.each_yellow(ASSIGNMENT, periods, self.assignment_student)
+        self.each_yellow(ASSIGNMENT, periods, self.assignment_student, "assignment")
 
     def assignment_student(self, r):
         attempted = set()
         while True:
-            rows = [x for x in self.page.evaluate(JS_ASSIGNMENT_ROWS) if x["key"] not in attempted]
+            rows = [x for x in self.page.evaluate(JS_ASSIGNMENT_ROWS) if x["key"] not in attempted
+                    and (self.items is None or self.item_id("assignment", r, x["action"], x["key"]) in self.items)]
             if not rows:
                 if not attempted:
                     log.info("  no Approve/Extend buttons")
                 return
             row = rows[0]
             attempted.add(row["key"])
+            id, label = self.item_id("assignment", r, row["action"], row["key"]), f"{row['action']}: {row['key']}"
             if self.dry:
                 log.info("  [dry-run] would %s: %s", row["action"], row["key"])
+                self.report(id, "pending", r, label)
                 continue
             before = len(self.dialogs)
             self.page.locator(f"[data-ae-btn='{row['i']}']").click()
@@ -333,12 +390,13 @@ class Bot:
             msgs = self.wait_popup(before, timeout=20 if row["action"] == "extend" else 3)
             self.stats["asg_approved" if row["action"] == "approve" else "asg_extended"] += 1
             log.info("  %s: %s %s", row["action"], row["key"], msgs or "")
+            self.report(id, "approved", r, label)
 
     # ---------- final report ----------
 
     def run_final_report(self, periods):
         log.info("=== FINAL REPORT ===")
-        self.each_yellow(FINAL_REPORT, periods, self.final_report_group)
+        self.each_yellow(FINAL_REPORT, periods, self.final_report_group, "final-report")
 
     def final_report_group(self, r):
         p = self.page
@@ -348,12 +406,17 @@ class Bot:
         if not n:
             log.info("  nothing to approve")
             return
+        id, label = self.item_id("final-report", r, n), f"{n} file(s)"
+        if self.changed(id, self.item_id("final-report", r, ""), r):
+            return
         submit = p.locator("#btnsbt")
         if not submit.is_visible():
             log.warning("  no SUBMIT button (inactive term?)")
+            self.report(id, "skipped", r, label, "no Submit button")
             return
         if self.dry:
             log.info("  [dry-run] would download all files and approve %d file(s)", n)
+            self.report(id, "pending", r, label)
             return
         if unviewed.count():
             # Files must be viewed before the Approve selects appear; "Download All File" marks them viewed.
@@ -368,6 +431,7 @@ class Bot:
         if not selects.count() or not submit.is_enabled():
             self.stats["errors"] += 1
             log.warning("  could not enable SUBMIT (%d file(s) still unviewed)", unviewed.count())
+            self.report(id, "failed", r, label, "Submit stayed disabled")
             return
         n = selects.count()
         before = len(self.dialogs)
@@ -377,12 +441,14 @@ class Bot:
             if p.locator("#btnok:visible").count():
                 log.info("  approved %d file(s): %s", n, p.locator("#allApprovedPopUp h3").inner_text().strip())
                 self.stats["fr_groups"] += 1
+                self.report(id, "approved", r, label)
                 p.locator("#btnok:visible").click()
                 self.settle()
                 return
             if p.locator("#popupAssess:visible").count():
                 self.stats["errors"] += 1
                 log.warning("  site asks for assessment scores here; not automated, skipped")
+                self.report(id, "failed", r, label, "the site asks for assessment scores")
                 p.reload(wait_until="load")
                 self.settle()
                 return
@@ -390,12 +456,15 @@ class Bot:
                 self.settle()
                 if any(re.search(r"success|approved", m, re.I) for m in self.dialogs[before:]):
                     self.stats["fr_groups"] += 1
+                    self.report(id, "approved", r, label)
                 else:
                     self.stats["errors"] += 1
+                    self.report(id, "failed", r, label, "the site did not confirm it; check it on the site")
                 return
             p.wait_for_timeout(250)
         self.stats["errors"] += 1
         log.warning("  no confirmation after SUBMIT")
+        self.report(id, "failed", r, label, "the site did not confirm it; check it on the site")
 
     # ---------- status / tracker ----------
 
@@ -662,6 +731,11 @@ def handle_microsoft(page, email, password, tries):
         loc = page.locator(sel).first
         return loc if loc.count() and loc.is_visible() else None
 
+    sign = vis("#idRichContext_DisplaySign")
+    if sign and tries.get("mfa") != sign.inner_text().strip():
+        tries["mfa"] = sign.inner_text().strip()
+        log.info("Microsoft: enter %s in the Authenticator app", tries["mfa"])
+        emit("mfa", number=tries["mfa"])
     tile = vis(f'[data-test-id="{email}"]') or vis(f'#tilesHolder :text("{email}")')
     if tile:
         log.info("Microsoft: picking account tile")
@@ -683,7 +757,14 @@ def handle_microsoft(page, email, password, tries):
         page.locator(pw_sel).first.wait_for(timeout=15000)
         return
     pw = vis(pw_sel)
-    if pw and password and tries["pw"] < 2:
+    if pw and tries["pw"]:  # one attempt only: repeated wrong passwords lock the account
+        page.wait_for_timeout(2000)
+        if vis(pw_sel):
+            errors = page.locator("[role=alert]:visible, [id*=Error]:visible").all_inner_texts()
+            reason = " ".join(dict.fromkeys(e.strip() for e in errors if e.strip()))
+            raise RuntimeError(f"Microsoft did not accept the password: {reason or 'no reason shown'}")
+        return
+    if pw and password:
         log.info("Microsoft: entering password")
         tries["pw"] += 1
         pw.fill(password)
@@ -872,7 +953,17 @@ def main():
     ap.add_argument("--periods", type=int, nargs="+", metavar="N",
                     help="periods to process, 1 = latest (default: the newest PERIODS from setup)")
     ap.add_argument("--report", action="store_true", help="only refresh the tracker page, approve nothing")
+    ap.add_argument("--json", action="store_true", help="print progress as JSON lines (for scripts); the log file is unchanged")
+    ap.add_argument("--items", metavar="FILE", help="handle only the item IDs in this JSON file (a list, from --dry-run --json)")
     args = ap.parse_args()
+    global json_mode
+    json_mode = args.json
+    if args.items:
+        if args.report or args.role or args.only or args.periods or args.limit is not None:
+            ap.error("--items cannot be combined with --report, --role, --only, --periods or --limit")
+        args.items = json.loads(Path(args.items).read_text(encoding="utf-8"))
+        if not isinstance(args.items, list) or not all(isinstance(i, str) and i.count("|") >= 4 for i in args.items):
+            ap.error("--items: the file must hold a JSON list of item IDs")
 
     if args.command == "setup":
         setup()
@@ -881,7 +972,8 @@ def main():
     email = os.getenv("BINUS_EMAIL", "")
     ss_user = os.getenv("SS_USERNAME", "")
     if not email and not ss_user:
-        print("Not set up yet. Run: binus-ae setup")
+        emit("error", message="Not set up yet")
+        print("Not set up yet. Run: binus-ae setup", file=sys.stderr if json_mode else sys.stdout)
         return 2
     password = saved_password("BINUS_PASSWORD", f"fs:{email}")
     ss_password = saved_password("SS_PASSWORD", f"ss:{ss_user}")
@@ -890,7 +982,10 @@ def main():
 
     LOGS.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-    for h in (logging.FileHandler(LOGS / f"{datetime.now():%Y-%m-%d}.log"), logging.StreamHandler(sys.stdout)):
+    handlers = [logging.FileHandler(LOGS / f"{datetime.now():%Y-%m-%d}.log")]
+    if not json_mode:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    for h in handlers:
         h.setFormatter(fmt)
         log.addHandler(h)
     log.setLevel(logging.INFO)
@@ -901,14 +996,17 @@ def main():
         jobs.append(("ss", PROFILE_SS, lambda page: login_ss(page, ss_user, ss_password)))
     if args.role in (None, "fs") and email:
         jobs.append(("fs", PROFILE, lambda page: login(page, email, password)))
+    if args.items is not None:
+        jobs = [j for j in jobs if any(i.startswith(f"{j[0]}|") for i in args.items)]
 
     browser = os.getenv("BINUS_AE_BROWSER", "webkit").lower()
     if browser not in BROWSERS:
-        print(f"Unknown browser {browser!r}. Run: binus-ae setup")
+        emit("error", message=f"Unknown browser {browser!r}")
+        print(f"Unknown browser {browser!r}. Run: binus-ae setup", file=sys.stderr if json_mode else sys.stdout)
         return 2
     engine, channel = BROWSERS[browser]
 
-    bots, login_failed, tracker_written = {}, [], False
+    bots, login_failed, tracker_written, unfinished = {}, [], False, set()
     with sync_playwright() as pw:
         for role, profile, do_login in jobs:
             log.info("##### %s #####", "SITE SUPERVISOR" if role == "ss" else "FACULTY SUPERVISOR")
@@ -916,12 +1014,13 @@ def main():
                 profile = profile.with_name(f"{profile.name}-{browser}")
             try:
                 ctx = getattr(pw, engine).launch_persistent_context(
-                    str(profile), channel=channel, chromium_sandbox=True, headless=args.headless,
+                    str(profile), channel=channel, chromium_sandbox=os.getenv("BINUS_AE_SANDBOX") != "0", headless=args.headless,
                     viewport={"width": 1440, "height": 900},
                 )
             except PWError as e:
                 log.error("Could not start the browser (run `binus-ae setup`): %s", str(e).splitlines()[0])
                 login_failed.append(role.upper())
+                emit("login", role=role, ok=False, reason="could not start the browser")
                 continue
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.set_default_timeout(30000)
@@ -930,8 +1029,10 @@ def main():
             except Exception as e:
                 log.error("Login failed: %s", e)
                 login_failed.append(role.upper())
+                emit("login", role=role, ok=False, reason=str(e).splitlines()[0])
                 ctx.close()
                 continue
+            emit("login", role=role, ok=True)
             bot = bots[role] = Bot(page, args, ss=role == "ss")
             try:
                 if role == "ss":
@@ -956,8 +1057,18 @@ def main():
             except Exception as e:
                 bot.stats["errors"] += 1
                 log.exception("Fatal: %s", e)
+                unfinished.add(role)
+                emit("error", message=f"{role}: {str(e).splitlines()[0] if str(e) else type(e).__name__}")
             finally:
                 ctx.close()
+
+    for i in args.items or []:
+        role = i.split("|")[0]
+        if role in bots and i in bots[role].reported:
+            continue
+        done = role in bots and role not in unfinished
+        emit("item", id=i, result="skipped" if done else "failed", role=role, section=i.split("|")[1], label="", period="",
+             student=i.split("|")[3], name="", reason="no longer pending" if done else "not reached")
 
     parts = []
     if "ss" in bots:
@@ -978,11 +1089,14 @@ def main():
         parts.append("tracker updated")
     summary = "; ".join(parts)
     log.info(summary)
-    full_run = not (args.dry_run or args.report or args.only or args.role or args.periods) and args.limit is None
+    full_run = not (args.dry_run or args.report or args.only or args.role or args.periods or args.items is not None) and args.limit is None
     if full_run and not errors and not login_failed:
         HOME.mkdir(parents=True, exist_ok=True)
         STATE.write_text(f"{datetime.now():%Y-%m}\n")
-    print(f"SUMMARY: {'[dry-run] ' if args.dry_run else ''}{summary}")
+    emit("summary", dry_run=args.dry_run, text=summary, errors=errors, login_failed=login_failed,
+         tracker=str(tracker) if tracker_written else "")
+    if not json_mode:
+        print(f"SUMMARY: {'[dry-run] ' if args.dry_run else ''}{summary}")
     notify(f"{'[dry-run] ' if args.dry_run else ''}{summary}")
     if login_failed and not bots:
         return 2

@@ -67,6 +67,10 @@ binus-ae --report             # only refresh the tracker page
 | `--periods 2 3` | Pick periods: 1 = newest. Default: the newest *N* from setup. |
 | `--limit N` | Handle at most N students per section (good for a first live run). |
 | `--headless` | No browser window (only once you are signed in). |
+| `--json` | Print progress as JSON lines, for scripts. With `--dry-run`, lists every pending item with an ID. |
+| `--items FILE` | Handle only the item IDs in this JSON file (a list). Items that changed or are no longer pending are skipped. |
+
+In a container, set `BINUS_AE_SANDBOX=0` if Chromium cannot start its sandbox.
 
 The Microsoft sign-in is remembered between runs. If Microsoft asks for MFA, run without `--headless` and approve it.
 
