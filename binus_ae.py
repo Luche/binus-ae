@@ -96,6 +96,13 @@ JS_ASSIGNMENT_ROWS = r"""() => [...document.querySelectorAll('#assignmentTable t
 JS_LIST_READY = r"""() => !!document.querySelector('.dataTables_empty') ||
   [...document.querySelectorAll('tr > td:first-child')].some(td => /^(BN\d+|\d{4}[A-Z]+-\w+)$/i.test(td.innerText.trim()))"""
 
+# Number to enter in Authenticator: the known elements (after a password, phone sign-in), else any text of exactly two digits.
+JS_NUMBER = r"""() => {
+  const show = e => e && e.offsetParent !== null && /^\d{2}$/.test(e.innerText.trim()) ? e.innerText.trim() : null;
+  return show(document.querySelector('#idRichContext_DisplaySign')) || show(document.querySelector('#idRemoteNGC_DisplaySign'))
+    || [...document.querySelectorAll('body *')].filter(e => !e.children.length && e.innerText !== undefined).map(show).find(Boolean) || null;
+}"""
+
 JS_SET_VALUE = "(el, v) => { jQuery(el).val(v).trigger('change'); }"
 
 JS_TABLE_ROWS = "() => jQuery('#StudentListTable').DataTable().rows().data().toArray()"
@@ -731,9 +738,9 @@ def handle_microsoft(page, email, password, tries):
         loc = page.locator(sel).first
         return loc if loc.count() and loc.is_visible() else None
 
-    sign = vis("#idRichContext_DisplaySign")
-    if sign and tries.get("mfa") != sign.inner_text().strip():
-        tries["mfa"] = sign.inner_text().strip()
+    number = page.evaluate(JS_NUMBER)
+    if number and tries.get("mfa") != number:
+        tries["mfa"] = number
         log.info("Microsoft: enter %s in the Authenticator app", tries["mfa"])
         emit("mfa", number=tries["mfa"])
     tile = vis(f'[data-test-id="{email}"]') or vis(f'#tilesHolder :text("{email}")')
@@ -754,7 +761,9 @@ def handle_microsoft(page, email, password, tries):
             nxt.click()
         else:
             em.press("Enter")
-        page.locator(pw_sel).first.wait_for(timeout=15000)
+        end = time.time() + 15
+        while time.time() < end and not vis(pw_sel) and not page.evaluate(JS_NUMBER):  # phone sign-in skips the password
+            page.wait_for_timeout(250)
         return
     pw = vis(pw_sel)
     if pw and tries["pw"]:  # one attempt only: repeated wrong passwords lock the account
